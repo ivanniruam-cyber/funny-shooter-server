@@ -1,71 +1,72 @@
-import { WebSocketServer } from "ws"
+const { WebSocketServer } = require("ws")
 
-const wss = new WebSocketServer({ port: 8080 })
-const rooms = new Map()
+const PORT = process.env.PORT || 8080
+const wss = new WebSocketServer({ port: PORT })
 
-console.log("✅ Server started on ws://localhost:8080")
-console.log("Waiting for players...")
+let players = {} // { ws, id }
+let waitingPlayer = null
+
+console.log(`🎮 Funny Shooter Server running on port ${PORT}`)
 
 wss.on("connection", (ws) => {
-  let roomId = null
-  let playerId = null
-
-  // Найти комнату где ждёт 1 игрок, или создать новую
-  for (const [id, room] of rooms) {
-    if (room.players.size === 1) {
-      roomId = id
-      break
-    }
+  // Максимум 2 игрока
+  if (Object.keys(players).length >= 2) {
+    ws.send(JSON.stringify({ type: "error", message: "Server full" }))
+    ws.close()
+    return
   }
 
-  if (!roomId) {
-    roomId = Math.random().toString(36).slice(2)
-    rooms.set(roomId, { players: new Map() })
-    console.log(`Room created: ${roomId}`)
-  }
+  // Назначаем ID
+  const playerId = waitingPlayer === null ? "p1" : "p2"
+  players[playerId] = ws
+  ws.playerId = playerId
 
-  const room = rooms.get(roomId)
-  playerId = room.players.size === 0 ? "p1" : "p2"
-  room.players.set(playerId, ws)
-
-  console.log(`Player ${playerId} joined room ${roomId}`)
-
-  // Сказать клиенту кто он
   ws.send(JSON.stringify({ type: "init", playerId }))
+  console.log(`✅ ${playerId} connected`)
 
-  // Если оба игрока в комнате — начать игру
-  if (room.players.size === 2) {
-    console.log(`Room ${roomId} — GAME START!`)
-    for (const [, client] of room.players) {
-      client.send(JSON.stringify({ type: "start" }))
-    }
+  if (waitingPlayer === null) {
+    // Первый игрок — ждём второго
+    waitingPlayer = ws
   } else {
-    ws.send(JSON.stringify({ type: "waiting" }))
+    // Второй игрок — начинаем игру!
+    waitingPlayer.send(JSON.stringify({ type: "start" }))
+    ws.send(JSON.stringify({ type: "start" }))
+    waitingPlayer = null
+    console.log("🚀 Game started!")
   }
 
   ws.on("message", (raw) => {
     let data
     try { data = JSON.parse(raw) } catch { return }
 
-    // Переслать сообщение второму игроку в комнате
-    for (const [id, client] of room.players) {
-      if (id !== playerId && client.readyState === 1) {
-        client.send(JSON.stringify({ ...data, from: playerId }))
-      }
+    const opponentId = ws.playerId === "p1" ? "p2" : "p1"
+    const opponent = players[opponentId]
+
+    if (!opponent || opponent.readyState !== 1) return
+
+    // Просто пересылаем противнику
+    if (data.type === "move" || data.type === "hit") {
+      opponent.send(JSON.stringify(data))
     }
   })
 
   ws.on("close", () => {
-    room.players.delete(playerId)
-    console.log(`Player ${playerId} left room ${roomId}`)
+    console.log(`❌ ${ws.playerId} disconnected`)
+    delete players[ws.playerId]
 
-    for (const [, client] of room.players) {
-      client.send(JSON.stringify({ type: "opponent_left" }))
+    if (waitingPlayer === ws) {
+      waitingPlayer = null
     }
 
-    if (room.players.size === 0) {
-      rooms.delete(roomId)
-      console.log(`Room ${roomId} deleted`)
+    // Сообщаем противнику
+    const opponentId = ws.playerId === "p1" ? "p2" : "p1"
+    const opponent = players[opponentId]
+    if (opponent && opponent.readyState === 1) {
+      opponent.send(JSON.stringify({ type: "opponent_left" }))
     }
+  })
+
+  ws.on("error", (err) => {
+    console.error(`Error from ${ws.playerId}:`, err.message)
   })
 })
